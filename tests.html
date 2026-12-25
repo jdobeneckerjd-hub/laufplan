@@ -1,0 +1,99 @@
+<!doctype html><html lang="de"><meta charset="utf-8"><title>Tests</title><pre id="o"></pre>
+<script type="module">
+import { PLAN, EINHEITEN } from './js/plan.js';
+import * as R from './js/regeln.js';
+import { leer, pruefe, fuehreZusammen } from './js/speicher.js';
+let ok = 0; const fehler = [];
+const gleich = (name, ist, soll) => JSON.stringify(ist) === JSON.stringify(soll) ? ok++ : fehler.push(`${name}: ist ${JSON.stringify(ist)}, soll ${JSON.stringify(soll)}`);
+const L = (id, datum, km, x = {}) => ({ id, datum, km, sek: Math.round(km * 405), hf: null, rpe: null, schmerz: 0, morgen: 'gleich', notiz: '', quelle: 'manuell', geaendert: 1, ...x });
+const S = (...laeufe) => ({ ...leer(), laeufe });
+const arten = (v) => v && v.arten;
+
+gleich('Montag', R.montagVon('2027-01-10'), '2027-01-04');
+gleich('Montag selbst', R.montagVon('2027-01-04'), '2027-01-04');
+gleich('ISO-Woche 2026', R.isoWoche('2026-12-31'), 53);
+gleich('alle Plan-KW = ISO-KW', PLAN.every((w) => R.isoWoche(w.montag) === w.kw), true);
+gleich('vor Start', R.aktuelleKw('2026-12-25'), 1);
+gleich('KW 2', R.aktuelleKw('2027-01-11'), 2);
+gleich('Sonntag KW 1', R.aktuelleKw('2027-01-10'), 1);
+
+// Plan exakt gelaufen (A Dienstag, B Freitag), Start 7 km am 27.12.
+{
+  const s = S(L('frei-start', '2026-12-27', 7)); const kons = [];
+  for (const w of PLAN) for (const [slot, d] of [['A', 1], ['B', 4]]) {
+    const tag = R.plusTage(w.montag, d);
+    gleich(`nächster KW${w.kw}${slot}`, R.naechster(s, tag), { kw: w.kw, slot });
+    const v = R.berechneVorschlag(s, w.kw, slot, tag);
+    if (v) kons.push(`KW${w.kw}${slot}:${v.arten}`);
+    s.laeufe.push(L(R.slotId(w.kw, slot), tag, R.einheit(w.kw, slot).km));
+  }
+  gleich('Plan exakt gelaufen: kein Vorschlag', kons, []);
+}
+// 10-%-Regel
+{
+  const s = S(L('frei-aaaa', '2027-01-05', 3.7));
+  const v = R.berechneVorschlag(s, 2, 'B', '2027-01-14');
+  gleich('Limit greift', [v.arten, v.neu.km], [['limit'], 4]);
+  s.laeufe[0].km = 4; gleich('genau 10 %', R.berechneVorschlag(s, 2, 'B', '2027-01-14'), null);
+  s.laeufe[0].km = 7; s.laeufe[0].datum = '2026-12-15'; gleich('Tag 30 zählt', R.berechneVorschlag(s, 2, 'B', '2027-01-14')?.arten.includes('einstieg') ?? false, false);
+  gleich('Tag 31 zählt nicht', arten(R.berechneVorschlag(s, 2, 'B', '2027-01-15')), ['einstieg']);
+}
+// Kein Kürzungsergebnis über der Grenze
+for (const c of Object.keys(EINHEITEN).filter((c) => !c.startsWith('RAD')))
+  for (let m = 1; m < EINHEITEN[c].km; m += 0.1) { const n = R.kuerzeAuf(c, m); if (n.km > m + 0.051 || !(n.min > 0) || n.min > EINHEITEN[c].min + 30) fehler.push(`kuerzeAuf ${c} ${m}: ${JSON.stringify(n)}`); else ok++; }
+gleich('weniger Wiederholungen', R.kuerzeAuf('F1', 5.8).aufbau, '10 min ein, 6× (1 min zügig + 2 min Trab), 10 min aus');
+// Schmerz
+{
+  const s = S(L('KW5B', '2027-02-05', 5.6), L('KW6A', '2027-02-09', 5, { schmerz: 3 }));
+  gleich('Schmerz 3 ist ok', R.berechneVorschlag(s, 6, 'B', '2027-02-11'), null);
+  s.laeufe[1].schmerz = 4;
+  let v = R.berechneVorschlag(s, 6, 'B', '2027-02-11');
+  gleich('Schmerz 4', [v.arten, v.neu.km], [['schmerz'], 4.1]);
+  s.laeufe[1].schmerz = 1; s.laeufe[1].morgen = 'schlechter';
+  gleich('Morgen schlechter', arten(R.berechneVorschlag(s, 6, 'B', '2027-02-11')), ['schmerz']);
+  s.laeufe[0].schmerz = 5; v = R.berechneVorschlag(s, 6, 'B', '2027-02-11');
+  gleich('zweimal auffällig', [v.arten, v.neu.km], [['schmerz', 'schmerz2'], 3.9]);
+  s.laeufe.push(L('KW6B', '2027-02-12', 4)); s.laeufe[0].schmerz = 0;
+  gleich('danach normal', R.berechneVorschlag(s, 7, 'A', '2027-02-16'), null);
+}
+{ // Tempo entfällt bei Schmerz
+  const v = R.berechneVorschlag(S(L('KW22B', '2027-06-04', 9.2, { schmerz: 6 })), 23, 'A', '2027-06-08');
+  gleich('kein Tempo', /^\d+ min locker$/.test(v.neu.aufbau), true);
+}
+// Verpasste Wochen
+{
+  const s = S(L('KW22B', '2027-06-04', 9.2));
+  const v = R.berechneVorschlag(s, 24 + 1, 'A', '2027-06-22');
+  gleich('nach Pause nur locker', [v.arten, v.neu.aufbau.endsWith('min locker')], [['pause'], true]);
+  const b = R.berechneVorschlag(S(L('KW22B', '2027-06-04', 6)), 26, 'B', '2027-07-02');
+  gleich('nach Pause vom Stand aus', [b.arten, b.neu.km], [['limit'], 6.6]);
+  gleich('lange Pause', R.berechneVorschlag(s, 30, 'B', '2027-07-30').neu.km, 3.7);
+}
+// Status, Entscheidung, Morgenfrage
+{
+  const s = S(L('frei-aaaa', '2027-01-05', 3.7));
+  gleich('verpasst', R.status(s, 1, 'A', '2027-01-11'), 'verpasst');
+  s.ausgelassen.KW2A = { an: true, zeit: 1 };
+  let x = R.sicht(s, 2, 'B', '2027-01-14');
+  gleich('Vorschlag da', !!x.vorschlag, true);
+  s.anpassungen.KW2B = { ...x.vorschlag, status: 'abgelehnt', geprueftKm: x.vorschlag.neu.km, zeit: 1 };
+  gleich('abgelehnt fragt nicht erneut', R.sicht(s, 2, 'B', '2027-01-14').vorschlag, null);
+  s.laeufe[0].schmerz = 5;
+  gleich('neuer Grund fragt erneut', !!R.sicht(s, 2, 'B', '2027-01-14').vorschlag, true);
+  s.laeufe[0].morgen = null;
+  gleich('Morgenfrage', R.offeneMorgenfrage(s, '2027-01-06')?.id, 'frei-aaaa');
+  gleich('nicht am selben Tag', R.offeneMorgenfrage(s, '2027-01-05'), null);
+}
+// Import / Zusammenführen
+{
+  const a = S(L('KW1A', '2027-01-05', 4), L('KW1B', '2027-01-08', 4)), b = S(L('KW1A', '2027-01-05', 5, { geaendert: 9 }), L('frei-bbbb', '2027-01-09', 2));
+  b.geloescht.KW1B = 5;
+  const { stand, bilanz } = fuehreZusammen(a, b);
+  gleich('Bilanz', bilanz, { neu: 1, geaendert: 1, entfernt: 1 });
+  gleich('neuere gewinnt', stand.laeufe.find((l) => l.id === 'KW1A').km, 5);
+  gleich('Rundreise', pruefe(JSON.parse(JSON.stringify(stand))).stand, stand);
+  gleich('fremde Datei', pruefe({ foo: 1 }), null);
+  gleich('kaputter Lauf', pruefe({ version: 1, laeufe: [{ id: '<b>', datum: 'x' }] }).verworfen, 1);
+}
+document.getElementById('o').textContent = `${ok} bestanden, ${fehler.length} fehlgeschlagen\n` + fehler.join('\n');
+</script></html>
